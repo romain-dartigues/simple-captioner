@@ -169,6 +169,7 @@ def _process_file(
         100.0 * delta / max(1, len(original)),
     )
     if dry_run:
+        logger.debug("# File: %s\n%s\n", path, cleaned)
         return True, len(original), len(cleaned)
     if backup_ext:
         backup = path.with_suffix(path.suffix + ("." + backup_ext.lstrip(".")))
@@ -260,8 +261,16 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("folder not found: %s", folder)
         return 2
     if not folder.is_dir():
-        logger.error("not a directory: %s", folder)
-        return 2
+        logger.warning("not a directory: %s", folder)
+        _process_file(
+            folder,
+            max_ngram_size=args.max_ngram_size,
+            max_repeats=args.max_repeats,
+            max_sentence_repeats=args.max_sentence_repeats,
+            dry_run=args.dry_run,
+            backup_ext=args.backup_ext or None,
+        )
+        return 0
 
     ext = args.extension.lstrip(".").strip() or "txt"
     pattern = f"*.{ext}"
