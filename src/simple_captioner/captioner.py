@@ -36,8 +36,10 @@ from .common import (
     DEFAULT_ATTN,
     DEFAULT_BATCH_SIZE,
     DEFAULT_MODEL_ID,
+    DEFAULT_NO_REPEAT_NGRAM_SIZE,
     DEFAULT_PREFETCH_WORKERS,
     DEFAULT_QUANT,
+    DEFAULT_REPETITION_PENALTY,
     IMAGE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     abort_event,
@@ -390,11 +392,26 @@ def preprocess_one(media_path: str, prompt: str, resolution_mode: str = "auto"):
     return preprocess_batch([media_path], prompt, resolution_mode)
 
 
-def _generation_kwargs(model_id: str, max_tokens: int) -> dict[str, Any]:
+def _generation_kwargs(
+    model_id: str,
+    max_tokens: int,
+    repetition_penalty: float = 1.0,
+    no_repeat_ngram_size: int = 0,
+) -> dict[str, Any]:
     """Per-family generation kwargs. JoyCaption upstream recommends
     sampling (temperature=0.6, top_p=0.9); other families stay greedy to
-    preserve the existing per-sample behavior."""
+    preserve the existing per-sample behavior.
+
+    `repetition_penalty` and `no_repeat_ngram_size` are HF GenerationConfig
+    knobs aimed at the captioner's worst failure mode — runaway loops like
+    "a cat. a cat. a cat. ..." They're only added when non-default so the
+    saved GenerationConfig of pre-tuned checkpoints isn't overridden for
+    callers who don't care."""
     kwargs: dict[str, Any] = {"max_new_tokens": max_tokens}
+    if repetition_penalty and repetition_penalty != 1.0:
+        kwargs["repetition_penalty"] = float(repetition_penalty)
+    if no_repeat_ngram_size and no_repeat_ngram_size > 0:
+        kwargs["no_repeat_ngram_size"] = int(no_repeat_ngram_size)
     if is_joycaption_model(model_id):
         kwargs.update(
             {
@@ -408,7 +425,12 @@ def _generation_kwargs(model_id: str, max_tokens: int) -> dict[str, Any]:
     return kwargs
 
 
-def run_generate(inputs, max_tokens: int):
+def run_generate(
+    inputs,
+    max_tokens: int,
+    repetition_penalty: float = 1.0,
+    no_repeat_ngram_size: int = 0,
+):
     """Move a CPU BatchFeature (any batch dim) to GPU in place, run
     model.generate, return (generated_ids, input_ids) on CPU. Mutates
     `inputs` (the .to() call rebinds its tensors to GPU); caller should
@@ -425,7 +447,12 @@ def run_generate(inputs, max_tokens: int):
         # `.model.vision_tower` (the inner LlavaModel owns the tower).
         vt_dtype = next(model.model.vision_tower.parameters()).dtype
         inputs_gpu["pixel_values"] = inputs_gpu["pixel_values"].to(vt_dtype)
-    gen_kwargs = _generation_kwargs(current_model_id, max_tokens)
+    gen_kwargs = _generation_kwargs(
+        current_model_id,
+        max_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
     with torch.inference_mode():
         generated_ids = model.generate(**inputs_gpu, **gen_kwargs)
     return generated_ids.cpu(), inputs_gpu["input_ids"].cpu()
@@ -453,13 +480,25 @@ def decode_one(generated_ids, input_ids) -> str:
     return decode_batch(generated_ids, input_ids)[0]
 
 
-def generate_caption(media_path, prompt, max_tokens, resolution_mode="auto"):
+def generate_caption(
+    media_path,
+    prompt,
+    max_tokens,
+    resolution_mode="auto",
+    repetition_penalty: float = 1.0,
+    no_repeat_ngram_size: int = 0,
+):
     """Single-sample orchestrator preserved for back-compat with callers
     that don't yet use the prefetched/batched pipeline."""
     t_start = monotonic()
     inputs = preprocess_one(media_path, prompt, resolution_mode)
     t_prep_end = monotonic()
-    generated_ids, input_ids = run_generate(inputs, max_tokens)
+    generated_ids, input_ids = run_generate(
+        inputs,
+        max_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
     t_gen_end = monotonic()
     caption = decode_one(generated_ids, input_ids)
     t_dec_end = monotonic()
@@ -572,7 +611,12 @@ def _prefetch_dispatcher(
             pass
 
 
-def _resolve_batch(future: Future, max_tokens: int):
+def _resolve_batch(
+    future: Future,
+    max_tokens: int,
+    repetition_penalty: float = 1.0,
+    no_repeat_ngram_size: int = 0,
+):
     """Await the preprocess Future, run the GPU step, decode. Returns
     (captions, n_samples, error_or_none). On error, captions is None."""
     try:
@@ -582,7 +626,12 @@ def _resolve_batch(future: Future, max_tokens: int):
         return None, 0, e
     try:
         t_gen_start = monotonic()
-        generated_ids, input_ids = run_generate(inputs, max_tokens)
+        generated_ids, input_ids = run_generate(
+            inputs,
+            max_tokens,
+            repetition_penalty=repetition_penalty,
+            no_repeat_ngram_size=no_repeat_ngram_size,
+        )
         t_gen_end = monotonic()
         captions = decode_batch(generated_ids, input_ids)
         logger.debug(
@@ -604,13 +653,20 @@ def _consume_batch_item(
     caption_extension: str,
     max_tokens: int,
     start: float,
+    repetition_penalty: float = 1.0,
+    no_repeat_ngram_size: int = 0,
 ) -> Iterator[BaseEvent]:
     """Resolve one 'batch' queue item: await the preprocess Future, run
     model.generate, write caption files, and yield one per-sample event
     (CaptionedEvent on success, ErrorEvent on preprocess/generate/write
     failure). The caller tallies events by type for the run stats."""
     _, indices, paths, future = item
-    captions, _n, err = _resolve_batch(future, max_tokens)
+    captions, _n, err = _resolve_batch(
+        future,
+        max_tokens,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
+    )
     if err is not None:
         elapsed_s = monotonic() - start
         for idx, media_path in zip(indices, paths):
@@ -677,6 +733,8 @@ def caption_folder(  # noqa: C901  — coordinator: setup + consumer loop + tear
     resolution_mode: str = "auto",
     batch_size: int = DEFAULT_BATCH_SIZE,
     prefetch_workers: int = DEFAULT_PREFETCH_WORKERS,
+    repetition_penalty: float = DEFAULT_REPETITION_PENALTY,
+    no_repeat_ngram_size: int = DEFAULT_NO_REPEAT_NGRAM_SIZE,
 ) -> Iterator[BaseEvent]:
     """Caption every image/video under `folder_path`, writing each
     caption next to its source file (sibling `.<caption_extension>`).
@@ -694,12 +752,14 @@ def caption_folder(  # noqa: C901  — coordinator: setup + consumer loop + tear
     batch_size = max(1, int(batch_size))
     prefetch_workers = max(1, int(prefetch_workers))
     caption_extension = sanitize_caption_extension(caption_extension)
+    repetition_penalty = max(1.0, float(repetition_penalty))
+    no_repeat_ngram_size = max(0, int(no_repeat_ngram_size))
     abort_event.clear()
 
     logger.info(
         "starting folder processing: model=%s quant=%s folder=%s skip_existing=%s "
         "caption_extension=%s max_tokens=%s resolution=%s batch_size=%s "
-        "prefetch_workers=%s prompt=%r",
+        "prefetch_workers=%s repetition_penalty=%s no_repeat_ngram_size=%s prompt=%r",
         current_model_id,
         current_quant,
         folder_path,
@@ -709,6 +769,8 @@ def caption_folder(  # noqa: C901  — coordinator: setup + consumer loop + tear
         resolution_mode,
         batch_size,
         prefetch_workers,
+        repetition_penalty,
+        no_repeat_ngram_size,
         prompt,
     )
 
@@ -794,7 +856,16 @@ def caption_folder(  # noqa: C901  — coordinator: setup + consumer loop + tear
                 continue
 
             # kind == "batch"
-            for event in _consume_batch_item(item, total, folder, caption_extension, max_tokens, start):
+            for event in _consume_batch_item(
+                item,
+                total,
+                folder,
+                caption_extension,
+                max_tokens,
+                start,
+                repetition_penalty=repetition_penalty,
+                no_repeat_ngram_size=no_repeat_ngram_size,
+            ):
                 if isinstance(event, CaptionedEvent):
                     processed += 1
                 else:

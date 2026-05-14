@@ -28,12 +28,18 @@ from .captioner import (
 from .common import (
     AVAILABLE_MODELS,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_NO_REPEAT_NGRAM_SIZE,
     DEFAULT_PROMPT,
+    DEFAULT_REPETITION_PENALTY,
     HELP_BATCH_SIZE,
+    HELP_NO_REPEAT_NGRAM_SIZE,
     HELP_PREFETCH_WORKERS,
+    HELP_REPETITION_PENALTY,
     HELP_RESOLUTION_MODE,
     MAX_BATCH_SIZE,
+    MAX_NO_REPEAT_NGRAM_SIZE,
     MAX_PREFETCH_WORKERS,
+    MAX_REPETITION_PENALTY,
     request_abort,
 )
 
@@ -77,6 +83,8 @@ control_keys = [
     "resolution_mode",
     "batch_size_slider",
     "prefetch_workers_slider",
+    "repetition_penalty_slider",
+    "no_repeat_ngram_size_slider",
     "status_output",
 ]
 
@@ -135,6 +143,8 @@ def process_folder(
     resolution_mode,
     batch_size,
     prefetch_workers,
+    repetition_penalty,
+    no_repeat_ngram_size,
 ):
     """Gradio handler: thin adapter that maps caption_folder() events
     to the (status, media, name_md, caption, progress, elapsed, *control_updates)
@@ -161,6 +171,8 @@ def process_folder(
         resolution_mode=resolution_mode,
         batch_size=batch_size,
         prefetch_workers=prefetch_workers,
+        repetition_penalty=repetition_penalty,
+        no_repeat_ngram_size=no_repeat_ngram_size,
     ):
         if isinstance(event, SkipEvent):
             rel_path = Path(event.path).relative_to(folder)
@@ -336,6 +348,24 @@ def run_gradio():
             )
 
         with gradio.Row():
+            ui_e["repetition_penalty_slider"] = gradio.Slider(
+                label="🔁 Repetition Penalty",
+                minimum=1.0,
+                maximum=MAX_REPETITION_PENALTY,
+                value=DEFAULT_REPETITION_PENALTY,
+                step=0.05,
+                info=HELP_REPETITION_PENALTY,
+            )
+            ui_e["no_repeat_ngram_size_slider"] = gradio.Slider(
+                label="🚫 No-Repeat N-gram",
+                minimum=0,
+                maximum=MAX_NO_REPEAT_NGRAM_SIZE,
+                value=DEFAULT_NO_REPEAT_NGRAM_SIZE,
+                step=1,
+                info=HELP_NO_REPEAT_NGRAM_SIZE,
+            )
+
+        with gradio.Row():
             ui_e["reset_button"] = gradio.Button("🔄 Reset to Default Prompt")
             ui_e["start_button"] = gradio.Button("🚀 Start Processing", interactive=True)
             ui_e["abort_button"] = gradio.Button("⛔ Abort", interactive=False)
@@ -366,6 +396,8 @@ def run_gradio():
                 ui_e["resolution_mode"],
                 ui_e["batch_size_slider"],
                 ui_e["prefetch_workers_slider"],
+                ui_e["repetition_penalty_slider"],
+                ui_e["no_repeat_ngram_size_slider"],
             ],
             outputs=[
                 ui_e["status_output"],

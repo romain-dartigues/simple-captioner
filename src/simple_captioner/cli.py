@@ -17,16 +17,20 @@ from .common import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL_ID,
+    DEFAULT_NO_REPEAT_NGRAM_SIZE,
     DEFAULT_PREFETCH_WORKERS,
     DEFAULT_PROMPT,
     DEFAULT_QUANT,
+    DEFAULT_REPETITION_PENALTY,
+    DISTRIBUTION,
     HELP_BATCH_SIZE,
+    HELP_NO_REPEAT_NGRAM_SIZE,
     HELP_PREFETCH_WORKERS,
+    HELP_REPETITION_PENALTY,
     HELP_RESOLUTION_MODE,
     QUANT_CHOICES,
     RESOLUTION_MODES,
     request_abort,
-DISTRIBUTION,
 )
 
 logger = logging.getLogger("caption_cli")
@@ -80,6 +84,20 @@ def _build_parser() -> ArgumentParser:
     p.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help=HELP_BATCH_SIZE, metavar="INT")
     p.add_argument(
         "--prefetch-workers", type=int, default=DEFAULT_PREFETCH_WORKERS, help=HELP_PREFETCH_WORKERS, metavar="INT"
+    )
+    p.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=DEFAULT_REPETITION_PENALTY,
+        help=HELP_REPETITION_PENALTY,
+        metavar="FLOAT",
+    )
+    p.add_argument(
+        "--no-repeat-ngram-size",
+        type=int,
+        default=DEFAULT_NO_REPEAT_NGRAM_SIZE,
+        help=HELP_NO_REPEAT_NGRAM_SIZE,
+        metavar="INT",
     )
     return p
 
@@ -143,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         resolution_mode=args.resolution_mode,
         batch_size=args.batch_size,
         prefetch_workers=args.prefetch_workers,
+        repetition_penalty=args.repetition_penalty,
+        no_repeat_ngram_size=args.no_repeat_ngram_size,
     ):
         if isinstance(event, AbortedEvent):
             exit_code = 130

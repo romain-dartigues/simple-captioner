@@ -4,23 +4,28 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Batch-captions a folder of images/videos using Qwen VL models from Hugging Face. Split across three files:
+Batch-captions a folder of images/videos using Qwen VL models from Hugging Face. Installed as the `simple-captioner` Python package; modules live under `src/simple_captioner/`:
 
-- **`captioner.py`** — library: model loading, inference helpers, the prefetch/batch pipeline, and the high-level `caption_folder()` generator that yields `SkipEvent` / `CaptionedEvent` / `ErrorEvent` / `CompleteEvent` / `AbortedEvent` dataclasses. Holds all module-level mutable state (`model`, `processor`, `current_model_id`, `current_quant`, `abort_event`).
-- **`app.py`** — Gradio UI. Imports from `captioner` and defines a thin `process_folder` generator that adapts events to Gradio update tuples (the `(status, media, name_md, caption, progress, elapsed, *control_updates)` shape). All UI-only state (`ui_e`, `control_keys`, the `toggle_controls` family, `_build_abort_yield`) lives here.
-- **`caption_cli.py`** — argparse CLI for headless runs (safe under nohup/tmux; doesn't die when a browser disconnects). Reuses `captioner.caption_folder()` directly; per-sample progress comes from `captioner`'s INFO logs.
+- **`common.py`** — fast-loading constants and the cooperative-cancellation primitive. Holds the file-extension tuples, model defaults / choice lists, slider bounds, and `abort_event` (`threading.Event`) + `request_abort()`. Deliberately kept torch-free so signal handlers, argparse-only paths, and `--help` don't pay the multi-second torch/transformers import cost.
+- **`captioner.py`** — library: model loading, inference helpers, the prefetch/batch pipeline, and the high-level `caption_folder()` generator. Yields the event hierarchy rooted at `BaseEvent(total, elapsed_s)` — `SkipEvent` / `CaptionedEvent` / `ErrorEvent` (per-sample) and `CompleteEvent` / `AbortedEvent` (terminal). All frozen, `kw_only=True` dataclasses. Holds the heavy module-level state (`model`, `processor`, `current_model_id`, `current_quant`).
+- **`app.py`** — Gradio UI. Imports from `captioner` / `common` and defines a thin `process_folder` generator that adapts events to Gradio update tuples (the `(status, media, name_md, caption, progress, elapsed, *control_updates)` shape). All UI-only state (`ui_e`, `control_keys`, the `toggle_controls` family, `_build_abort_yield`) lives here. Exposes `main()` which `pyproject.toml` wires to the `gsimple-captioner` gui-script.
+- **`cli.py`** — argparse CLI for headless runs (safe under nohup/tmux; doesn't die when a browser disconnects). Reuses `captioner.caption_folder()` directly; per-sample progress comes from `captioner`'s INFO logs. Exposes `main()` which `pyproject.toml` wires to the `simple-captioner` console script.
+- **`cleanup.py`** — stdlib-only post-processor for caption files (no torch / transformers / GPU). Exposes `clean_caption(text)` plus a CLI (`simple-captioner-cleanup`) that walks a folder and trims repetition loops in already-generated caption files. Safety net for loops that survived the generation-time `repetition_penalty` / `no_repeat_ngram_size` guards.
 
 ## Commands
 
 This fork uses **uv** with a CUDA 13 PyTorch index (the upstream README still describes the older `pip install -r requirements.txt` flow against CUDA 12.8 — `pyproject.toml` is the source of truth for this fork).
 
 ```bash
-uv sync                                     # install deps from pyproject.toml/uv.lock (resolves torch from pytorch-cu130 index)
-uv run python app.py                        # launch the Gradio UI (also: ./run_app.sh once a venv is active)
-uv run python caption_cli.py FOLDER [...]   # headless CLI; --help for flags, --list-models for suggested ids
-uv run ruff check .                         # lint (config: line-length 120, selects C/E/F/I/W)
-uv run ruff format .                        # format
+uv sync                                  # install deps from pyproject.toml/uv.lock (resolves torch from pytorch-cu130 index)
+uv run simple-captioner FOLDER [...]     # headless CLI (entry point in [project.scripts]); --help for flags, --list-models for suggested ids
+uv run gsimple-captioner                 # launch the Gradio UI (entry point in [project.gui-scripts])
+uv run simple-captioner-cleanup FOLDER   # post-process caption files to trim repetition loops (stdlib only, no GPU)
+uv run ruff check .                      # lint (config: line-length 120, selects C/E/F/I/W)
+uv run ruff format .                     # format
 ```
+
+Module-form invocation works too: `uv run python -m simple_captioner.cli FOLDER` and `uv run python -m simple_captioner.app`. The legacy `run_app.sh` script still references the old root-level `app.py` and is stale — prefer `uv run gsimple-captioner`.
 
 There is no test suite.
 
@@ -28,7 +33,7 @@ There is no test suite.
 
 ### Module-level mutable state
 
-`model`, `processor`, `current_model_id`, `current_quant`, and `abort_event` live in `captioner.py` and are shared by the Gradio UI handlers and the CLI (one loaded model per process). `ui_e` lives in `app.py` and is Gradio-only. `unload_model()` / `load_selected_model()` rebind the model/processor; the inference helpers (`preprocess_batch`, `run_generate`, `decode_batch`) read them. Anything that touches model lifecycle must go through `load_selected_model()` so the fallback / cache-clear / left-padding configuration stays consistent. The model is **not** loaded at import — it loads lazily when the user clicks "Load / Reload Model" in the UI, or up-front in the CLI before `caption_folder()` is called.
+`model`, `processor`, `current_model_id`, and `current_quant` live in `captioner.py` and are shared by the Gradio UI handlers and the CLI (one loaded model per process). The cooperative-cancellation primitive `abort_event` and its setter `request_abort()` live in `common.py` so signal handlers and config-only callers can import them without dragging in torch/transformers. `ui_e` lives in `app.py` and is Gradio-only. `unload_model()` / `load_selected_model()` rebind the model/processor; the inference helpers (`preprocess_batch`, `run_generate`, `decode_batch`) read them. Anything that touches model lifecycle must go through `load_selected_model()` so the fallback / cache-clear / left-padding configuration stays consistent. The model is **not** loaded at import — it loads lazily when the user clicks "Load / Reload Model" in the UI, or up-front in the CLI before `caption_folder()` is called.
 
 ### Inference decomposition: preprocess / run / decode
 
@@ -42,7 +47,7 @@ The captioning code is split into pure stages so the prefetcher and batched gene
 
 ### Pipeline: dispatcher → ThreadPoolExecutor → consumer
 
-`captioner.caption_folder()` is the library entry point — a generator that owns the pipeline and yields `CaptionEvent` instances. Both `app.process_folder` (Gradio adapter) and `caption_cli.main` iterate it.
+`captioner.caption_folder()` is the library entry point — a generator that owns the pipeline and yields `BaseEvent` subclasses. Both `app.process_folder` (Gradio adapter) and `cli.main` iterate it. Per-sample events (`SkipEvent` / `CaptionedEvent` / `ErrorEvent`) all carry `idx` + `path`; terminal events (`CompleteEvent` / `AbortedEvent`) carry `processed` / `skipped` / `failed`; both groups inherit `total` + `elapsed_s` from `BaseEvent`. The dataclasses are `frozen=True, kw_only=True` so adding a field to `BaseEvent` doesn't shuffle subclass constructor positional order — every yield site already uses keyword arguments.
 
 1. **`_prefetch_dispatcher` (thread)** — walks `media_files` in order, groups runs of non-skipped files into batches of up to `batch_size`, and submits each batch as a `Future` to a `ThreadPoolExecutor` of `prefetch_workers` threads. Skip detection happens inline (no executor work). Pushes ordered tagged items onto a bounded `Queue`:
    - `("skip",  idx,     path,  None)`
@@ -86,7 +91,6 @@ JoyCaption Beta One (`fancyfeast/llama-joycaption-beta-one-hf-llava`) is a LLaVA
 - **pixel_values dtype**: `run_generate()` casts `pixel_values` to the SigLIP vision tower's parameter dtype before generation. The processor returns fp32; the vision tower is in fp16/bf16 (it's deliberately not BnB-quantized — see next point), so without the cast SigLIP's forward errors on a dtype mismatch. The tower lives at `model.model.vision_tower` in transformers 5.x.
 - **Vision tower is skipped from bnb quantization**: `load_selected_model` adds `llm_int8_skip_modules=["vision_tower"]` to `BitsAndBytesConfig` whenever `is_joycaption_model(...)` is true (`llm_int8_skip_modules` is honored for both 4-bit and 8-bit despite the name). Required because SigLIP's `nn.MultiheadAttention` calls `F.multi_head_attention_forward → F.linear` directly with the raw weight tensor, bypassing `Linear4bit.forward`'s dequantization. With a quantized vision-tower weight that path crashes with `self and mat2 must have the same dtype, but got BFloat16 and Byte`. Cost: ~0.4 GB extra VRAM for the fp16/bf16 vision tower — negligible vs. the LM weights.
 - **Pre-quantized variants are not listed**: `heavlav/llama-joycaption-beta-one-hf-llava-4bit` baked the quant into the vision tower at save time, hits the same bug, and we can't undo it from our side. Stick with the un-quantized fancyfeast checkpoint + our own bnb config.
-- **`DEFAULT_MAX_TOKENS = 256`**: JoyCaption captions are typically 200–400 tokens; the previous 128 default truncated.
 - **`pad_token` fallback**: Llama-3.1's tokenizer ships without a `pad_token`, which breaks the processor's `padding=True`. `load_selected_model` aliases `pad_token = eos_token` whenever it's missing (no-op for Qwen tokenizers that already have one) and propagates the id to `model.generation_config.pad_token_id`.
 
 ### Qwen3.5 thinking-mode handling
@@ -117,7 +121,7 @@ Forgetting step 2 causes silent UI drift (wrong components get enabled/disabled)
 
 ### Abort flow
 
-`captioner.abort_event` (a `threading.Event`) is the user-facing cancellation signal. Both the Gradio abort button (`app.abort_process`) and the CLI's SIGINT handler call `captioner.request_abort()` which sets it. The flag is checked at the top of each consumer iteration in `caption_folder` **and** at the top of each `_prefetch_dispatcher` iteration. `caption_folder` clears the event at the start of every run, so a leftover abort from a previous Gradio session doesn't poison the next one. The abort button has `queue=False` so it bypasses Gradio's queue and flips the flag immediately even while a generation is in-flight; the in-flight `model.generate()` call still runs to completion — abort takes effect on the *next* batch, which then yields an `AbortedEvent`. The producer-side `cancel` `threading.Event` is a separate, internal signal used only for thread cleanup in the `finally` block.
+`common.abort_event` (a `threading.Event`) is the user-facing cancellation signal — it lives in `common.py` rather than `captioner.py` so signal handlers can import it without paying the torch/transformers import cost. Both the Gradio abort button (`app.abort_process`) and the CLI's SIGINT handler call `common.request_abort()` which sets it. The flag is checked at the top of each consumer iteration in `caption_folder` **and** at the top of each `_prefetch_dispatcher` iteration. `caption_folder` clears the event at the start of every run, so a leftover abort from a previous Gradio session doesn't poison the next one. The abort button has `queue=False` so it bypasses Gradio's queue and flips the flag immediately even while a generation is in-flight; the in-flight `model.generate()` call still runs to completion — abort takes effect on the *next* batch, which then yields an `AbortedEvent`. The producer-side `cancel` `threading.Event` is a separate, internal signal used only for thread cleanup in the `finally` block.
 
 In the CLI, a second Ctrl+C raises `SystemExit(130)` for force-exit — useful if `model.generate()` is genuinely stuck and the cooperative path won't return.
 
@@ -129,10 +133,21 @@ In the CLI, a second Ctrl+C raises `SystemExit(130)` for force-exit — useful i
 
 For each input file `foo.jpg`, the caption is written as `foo.<ext>` next to it (via `captioner.caption_path_for`). The extension is taken from the **Caption File Extension** UI textbox / `--caption-extension` CLI flag (default `txt`); the user enters it without the leading dot, and `captioner.sanitize_caption_extension()` strips stray dots/whitespace and falls back to `txt` if empty. `skip_existing` checks for the file at that exact extension before invoking the model — switching extensions effectively re-captions everything because the old `.txt` files no longer count as "already captioned". Subfolders are walked recursively via `Path.rglob`.
 
+### Anti-repetition controls
+
+VL models — especially Qwen3-VL with greedy decoding — periodically get stuck in tight loops ("a cat. a cat. a cat. ..."). Two HF `GenerationConfig` knobs nudge `model.generate` away from that:
+
+- `repetition_penalty` — multiplicative penalty on tokens already present. Defaults to `DEFAULT_REPETITION_PENALTY = 1.1` (mild). Values >1.3 start hurting fluency.
+- `no_repeat_ngram_size` — forbid any n-gram of this exact size from repeating verbatim. Defaults to `0` (off) because the blunt cutoff can prevent legitimate repeats (names, common phrases). 3-5 kills tight loops if you can afford the blocking.
+
+Threaded as keyword arguments from `caption_folder()` → `_consume_batch_item()` → `_resolve_batch()` → `run_generate()` → `_generation_kwargs()`. The kwargs are only added to the `generate()` call when non-default, so we don't override a checkpoint's saved `GenerationConfig` for callers who leave them alone. Exposed in both the Gradio UI (sliders) and the CLI (`--repetition-penalty` / `--no-repeat-ngram-size`). The single-sample `generate_caption()` wrapper accepts them too.
+
+Any loop that escapes the generation-time guards is meant to be cleaned up after the fact by `cleanup.py` / `simple-captioner-cleanup`.
+
 ## Style
 
 - Editorconfig: 4-space indent, LF, UTF-8. Ruff line length 120.
-- Imports are grouped `# stdlib` / `# dependencies` by hand-written comments — preserve that style when adding imports.
+- Imports are grouped `# stdlib` / `# dependencies` / `# project` (intra-package, e.g. `from .common import …`) by hand-written comments — preserve that style when adding imports.
 
 ## Rules
 

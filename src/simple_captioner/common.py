@@ -18,6 +18,16 @@ DEFAULT_QUANT = "8-bit"  # "None" | "8-bit" | "4-bit"
 DEFAULT_ATTN = "eager"
 DEFAULT_MAX_TOKENS = 2048
 
+# Anti-repetition generation knobs. VL models occasionally get stuck in tight
+# loops ("a cat. a cat. a cat. ..."); these two GenerationConfig parameters
+# nudge generate() away from that without much quality cost at mild values.
+# Defaults are conservative: a tiny repetition_penalty by default, n-gram
+# blocking off because it's blunt (forbids legitimate repeats like names).
+DEFAULT_REPETITION_PENALTY = 1.1
+DEFAULT_NO_REPEAT_NGRAM_SIZE = 0
+MAX_REPETITION_PENALTY = 2.0
+MAX_NO_REPEAT_NGRAM_SIZE = 10
+
 AVAILABLE_MODELS = [
     "Qwen/Qwen3.5-4B",
     "Qwen/Qwen3.5-9B",
@@ -66,6 +76,17 @@ HELP_PREFETCH_WORKERS = (
 )
 
 HELP_RESOLUTION_MODE = "Choose the resolution mode for visual input."
+
+HELP_REPETITION_PENALTY = (
+    "Multiplicative penalty on tokens already present in the context. "
+    "1.0 disables; ~1.1 trims most loops with little quality cost; "
+    "values >1.3 start hurting fluency."
+)
+HELP_NO_REPEAT_NGRAM_SIZE = (
+    "Forbid any n-gram of this exact size from repeating verbatim. "
+    "0 disables. 3-5 kills tight loops but may block legitimate repeats "
+    "(names, common phrases)."
+)
 
 # Cooperative cancellation signal for caption_folder(). The Gradio
 # abort button and the CLI's SIGINT handler both set this via
