@@ -23,7 +23,7 @@ from .common import DISTRIBUTION
 
 logger = getLogger("caption_cleanup")
 
-DEFAULT_MAX_NGRAM_SIZE = 10
+DEFAULT_MAX_NGRAM_SIZE = 20
 DEFAULT_MAX_REPEATS = 2
 DEFAULT_MAX_SENTENCE_REPEATS = 1
 
@@ -105,6 +105,12 @@ def collapse_ngram_repeats(
                 j += k
             if reps > max_repeats:
                 out.extend(words[i : i + k * max_repeats])
+                # If a partial copy of the same window follows (the generator
+                # was cut off mid-cycle, e.g. "...quality, no light source"),
+                # consume that prefix too so the run ends on a clean boundary.
+                partial_len = min(k - 1, n - j)
+                if partial_len > 0 and words[j : j + partial_len] == window[:partial_len]:
+                    j += partial_len
                 i = j
                 collapsed = True
                 break
@@ -114,18 +120,99 @@ def collapse_ngram_repeats(
     return out
 
 
+def _trim_trailing_partial_block(blocks: list[str]) -> list[str]:
+    """If the last block is a strict word-level prefix of some earlier block
+    in the list, drop it. Handles the "generator was cut off mid-phrase"
+    case: the comma cycle was "..., no light source quality, no light
+    source type, ..., no light source quality, **no light source**" — the
+    trailing block has the same first few words as a cycle entry but is
+    missing its suffix, so block-level equality doesn't catch it.
+
+    Conservative: only fires when the trailing block is strictly shorter
+    than an earlier match (proper prefix) and the line has at least four
+    blocks. Both guards keep this from chewing up legitimate single-word
+    tail phrases on short lines."""
+    if len(blocks) < 4:
+        return blocks
+    last_words = blocks[-1].split()
+    if not last_words:
+        return blocks
+    for earlier in blocks[:-1]:
+        earlier_words = earlier.split()
+        if len(earlier_words) > len(last_words) and earlier_words[: len(last_words)] == last_words:
+            return blocks[:-1]
+    return blocks
+
+
+def collapse_comma_block_repeats(
+    text: str,
+    max_ngram_size: int = DEFAULT_MAX_NGRAM_SIZE,
+    max_repeats: int = DEFAULT_MAX_REPEATS,
+) -> str:
+    """Per-line: split on commas, run the n-gram collapser on the resulting
+    phrase list, rejoin with ', '. Catches loops whose repeating unit is a
+    multi-word phrase that the word-level pass can't see — when the cycle
+    expressed in words exceeds max_ngram_size.
+
+    A common VL-model failure mode looks like
+    "..., X1, X2, ..., X11, X1, X2, ..., X11, X1, X2, ..., X11, ..." —
+    an 11-phrase cycle inside a single comma-chain (~44 words). Word-level
+    n-gram collapse misses it at any reasonable max_ngram_size; treating
+    each comma-block as one unit shrinks the cycle to 11 tokens which
+    fits comfortably.
+
+    Per-line scoping keeps unrelated sections (e.g. a separate paragraph)
+    from accidentally being merged together."""
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        nl = line[len(body) :]
+        if "," not in body:
+            out_lines.append(line)
+            continue
+        stripped = body.lstrip()
+        leading = body[: len(body) - len(stripped)]
+        blocks = [b.strip() for b in stripped.split(",")]
+        collapsed = collapse_ngram_repeats(
+            blocks,
+            max_ngram_size=max_ngram_size,
+            max_repeats=max_repeats,
+        )
+        if collapsed == blocks:
+            out_lines.append(line)
+            continue
+        # The line had a cycle the n-gram pass collapsed; aggressively trim a
+        # truncated trailing block whose words prefix an earlier block.
+        collapsed = _trim_trailing_partial_block(collapsed)
+        out_lines.append(leading + ", ".join(collapsed) + nl)
+    return "".join(out_lines)
+
+
 def clean_caption(
     text: str,
     max_ngram_size: int = DEFAULT_MAX_NGRAM_SIZE,
     max_repeats: int = DEFAULT_MAX_REPEATS,
     max_sentence_repeats: int = DEFAULT_MAX_SENTENCE_REPEATS,
 ) -> str:
-    """Two-pass cleanup. Sentence pass first to kill the loud failure mode
-    ("Foo. Foo. Foo. Foo."), then word-level n-gram collapse to catch the
-    sub-sentence cases ("with blue eyes blue eyes blue eyes")."""
+    """Three-pass cleanup, ordered coarse-to-fine. Each pass narrows the
+    scope of what counts as a "unit":
+
+    1. Sentence pass — collapses consecutive duplicate sentences
+       ("Foo. Foo. Foo. Foo." -> "Foo.").
+    2. Comma-block pass — splits each line on commas and collapses cyclic
+       repeats in the phrase list ("X1, X2, ..., X11, X1, X2, ..."
+       -> two cycles kept). Critical for the open-ended-enumeration
+       failure mode that survives the word-level pass.
+    3. Word pass — catches whatever remains
+       ("blue eyes blue eyes blue eyes" -> "blue eyes blue eyes")."""
     if not text:
         return text
     deduped = collapse_consecutive_sentences(text, max_repeats=max_sentence_repeats)
+    deduped = collapse_comma_block_repeats(
+        deduped,
+        max_ngram_size=max_ngram_size,
+        max_repeats=max_repeats,
+    )
     words = deduped.split()
     if not words:
         return deduped.strip()
