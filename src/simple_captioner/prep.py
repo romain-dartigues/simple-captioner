@@ -42,19 +42,25 @@ NATIVE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 # Pillow-readable formats we'll re-encode.
 # Anything outside this list and NATIVE_EXTENSIONS is ignored (not our file).
 CONVERT_EXTENSIONS = (
-    ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif",
-    ".jp2", ".jpe", ".jfif", ".jpx", ".heic", ".heif",
+    ".avif",
+    ".bmp",
+    ".gif",
+    ".heic",
+    ".heif",
+    ".jfif",
+    ".jp2",
+    ".jpe",
+    ".jpx",
+    ".tif",
+    ".tiff",
+    ".webp",
 )
 
 ALL_IMAGE_EXTENSIONS = NATIVE_EXTENSIONS + CONVERT_EXTENSIONS
 
-# Caption sidecar extensions cleaned up when an image is removed. Covers the
-# captioner's default (`txt`) plus the two most common community alternatives.
-SIDECAR_EXTENSIONS = (".txt", ".caption", ".tags")
-
 TARGET_FORMATS = {
-    "png": "PNG",
     "jpg": "JPEG",
+    "png": "PNG",
 }
 
 
@@ -97,59 +103,37 @@ def _save(img: Image.Image, dest: Path, target_format: str) -> None:
         img.save(dest, format="PNG", optimize=True)
 
 
-def _find_sidecars(image_path: Path) -> list[Path]:
-    return [
-        sidecar
-        for ext in SIDECAR_EXTENSIONS
-        if (sidecar := image_path.with_suffix(ext)).is_file()
-    ]
-
-
 def _remove_small(path: Path, w: int, h: int, min_side: int, dry_run: bool) -> str:
-    sidecars = _find_sidecars(path)
-    verb = "would remove" if dry_run else "remove"
-    suffix = "" if not sidecars else f" + {len(sidecars)} sidecar(s)"
-    logger.info("%s small %dx%d (min=%d): %s%s", verb, w, h, min_side, path, suffix)
-    if dry_run:
-        return "removed_small"
-    for sidecar in sidecars:
+    logger.info("del: small %d×%d (min=%d): %s", w, h, min_side, path)
+    if not dry_run:
         try:
-            sidecar.unlink()
+            path.unlink()
         except OSError as e:
-            logger.error("sidecar unlink failed: %s (%s)", sidecar, e)
-    try:
-        path.unlink()
-    except OSError as e:
-        logger.error("unlink failed: %s (%s)", path, e)
-        return "error"
+            logger.error("unlink failed: %s (%s)", path, e)
+            return "error"
     return "removed_small"
 
 
-def _convert(
-    img: Image.Image, path: Path, w: int, h: int, target_format: str, target_ext: str, dry_run: bool
-) -> str:
-    dest = path.with_suffix("." + target_ext)
+def _convert(img: Image.Image, path: Path, w: int, h: int, target_format: str, target_ext: str, dry_run: bool) -> str:
+    dest = path.with_suffix(f".{target_ext}")
     # Different-basename collision: refuse rather than clobber a sibling.
     # Same-path can't happen here — NATIVE_EXTENSIONS short-circuits earlier.
     if dest.exists() and dest != path:
         logger.warning("target already exists, skipping conversion: %s -> %s", path, dest)
         return "error"
 
-    verb = "would convert" if dry_run else "convert"
-    logger.info("%s %dx%d %s -> %s", verb, w, h, path, dest)
-    if dry_run:
-        return "converted"
-
-    try:
-        out = _prepare_for_save(img, target_format)
-        _save(out, dest, target_format)
-    except (OSError, ValueError) as e:
-        logger.error("encode failed for %s (%s)", path, e)
-        return "error"
-    try:
-        path.unlink()
-    except OSError as e:
-        logger.error("source unlink failed: %s (%s)", path, e)
+    logger.info("convert: %d×%d %s -> %s", w, h, path, dest)
+    if not dry_run:
+        try:
+            out = _prepare_for_save(img, target_format)
+            _save(out, dest, target_format)
+        except (OSError, ValueError) as e:
+            logger.error("encode failed for %s (%s)", path, e)
+            return "error"
+        try:
+            path.unlink()
+        except OSError as e:
+            logger.error("source unlink failed: %s (%s)", path, e)
     return "converted"
 
 
@@ -160,8 +144,8 @@ def _process_file(
     target_ext: str,
     dry_run: bool,
 ) -> str:
-    """Process a single image. Returns one of:
-    `"kept"`, `"removed_small"`, `"converted"`, `"error"`."""
+    """Process a single image.
+    Returns one of: `"kept"`, `"removed_small"`, `"converted"`, `"error"`."""
     try:
         img = _open_oriented(path)
     except (UnidentifiedImageError, OSError) as e:
@@ -172,17 +156,13 @@ def _process_file(
     if min(w, h) < min_side:
         return _remove_small(path, w, h, min_side, dry_run)
     if path.suffix.lower() in NATIVE_EXTENSIONS:
-        logger.debug("keep %s (%dx%d)", path, w, h)
+        logger.debug("keep %s (%d×%d)", path, w, h)
         return "kept"
     return _convert(img, path, w, h, target_format, target_ext, dry_run)
 
 
 def _walk_images(folder: Path) -> list[Path]:
-    return sorted(
-        path
-        for path in folder.rglob("*")
-        if path.is_file() and path.suffix.lower() in ALL_IMAGE_EXTENSIONS
-    )
+    return sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in ALL_IMAGE_EXTENSIONS)
 
 
 def _build_parser() -> ArgumentParser:
@@ -203,7 +183,7 @@ def _build_parser() -> ArgumentParser:
     p.add_argument("folder", help="Dataset folder; walked recursively. A single image file is also accepted.")
     p.add_argument(
         "--model",
-        choices=tuple(MODEL_MIN_SIDE),
+        choices=sorted(MODEL_MIN_SIDE),
         default="sdxl",
         help="Target training model. Sets the default minimum shortest-side threshold.",
     )
@@ -216,11 +196,12 @@ def _build_parser() -> ArgumentParser:
     )
     p.add_argument(
         "--convert-to",
-        choices=tuple(TARGET_FORMATS),
+        choices=sorted(TARGET_FORMATS),
         default="png",
         help="Target format for non-trainable image conversion.",
     )
     p.add_argument(
+        "-n",
         "--dry-run",
         dest="dry_run",
         action=BooleanOptionalAction,
@@ -262,7 +243,10 @@ def main(argv: list[str] | None = None) -> int:
     logger.warning(
         "%s %s (model=%s min_side=%d convert_to=%s)%s",
         "scanning" if args.dry_run else "preparing",
-        folder, args.model, min_side, args.convert_to,
+        folder,
+        args.model,
+        min_side,
+        args.convert_to,
         " [dry-run]" if args.dry_run else "",
     )
 
@@ -279,9 +263,13 @@ def main(argv: list[str] | None = None) -> int:
 
     verb = "would" if args.dry_run else "did"
     logger.warning(
-        "%s prep %d files: %d kept, %d removed (too small), %d converted, %d errors",
-        verb, len(targets),
-        counts["kept"], counts["removed_small"], counts["converted"], counts["error"],
+        "%s prep %d files: %d kept, %d removed, %d converted, %d errors",
+        verb,
+        len(targets),
+        counts["kept"],
+        counts["removed_small"],
+        counts["converted"],
+        counts["error"],
     )
     return 0
 
