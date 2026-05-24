@@ -27,6 +27,7 @@ flash4 = [
 [project.scripts]
 simple-captioner = "simple_captioner.cli:main"
 simple-captioner-cleanup = "simple_captioner.cleanup:main"
+simple-captioner-prep = "simple_captioner.prep:main"
 
 [project.gui-scripts]
 gsimple-captioner = "simple_captioner.app:main"
