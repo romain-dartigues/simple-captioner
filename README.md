@@ -22,6 +22,9 @@ uv run --extra flash4 --with scalene --python 3.10 gsimple-captioner
 
 # Gradio is nice, but I like the CLI
 uv run simple-captioner -h
+
+# upgrading dependencies? uv save the day
+uv sync --upgrade
 ```
 
 ## This works for me™
